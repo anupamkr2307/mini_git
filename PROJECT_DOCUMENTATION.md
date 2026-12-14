@@ -1,137 +1,153 @@
-# MiniGit technical walkthrough
+# MiniGit technical documentation
 
-MiniGit implements the local version-control loop in Go. The React dashboard gives users another way to invoke the same operations and inspect their results. Start with the [README demo](README.md#try-it), then follow a file from the working tree to a commit.
+MiniGit is a local version control system for regular files. It records staged snapshots of a working directory in a `.mgit/` store and supports history, branches, checkout, merge, and reset. A Cobra CLI and a React dashboard expose the same Go engine. For build instructions and a first commit using your own folder, see the [quick start](README.md#quick-start).
 
-## 1. Source map
-
-| Area | Responsibility |
-| --- | --- |
-| [CLI](cmd/root.go) | Cobra commands resolve the repository from the working directory and call the core under a repository lock. |
-| [Repository and refs](pkg/core/repo.go) | Discover and initialize `.mgit/`, validate paths, and coordinate CLI and dashboard access. [Branch logic](pkg/core/branch.go) |
-| [Staging and objects](pkg/core/staging.go) | Stage files and deletions, compute status, and build commits. [Object format](pkg/core/object.go) |
-| [Worktree transitions](pkg/core/worktree.go) | Preflight destinations, prepare replacement files, and roll back file changes on ordinary errors. |
-| [Merge engine](pkg/core/merge.go) | Walk commit ancestry, select a merge base, and reconcile snapshots. |
-| [HTTP API](pkg/api/server.go) | Serve the embedded frontend and expose repository operations on loopback. |
-| [Dashboard](web/src/App.tsx) | Render working changes, branches, and history. Refresh after mutations and poll for CLI edits. |
-
-## 2. Storage model
-
-```text
-.mgit/
-├── HEAD                Current branch reference or detached commit ID
-├── index               JSON map of staged path → blob ID
-├── objects/
-│   ├── <blob-id>       Raw file contents
-│   └── <commit-id>     JSON snapshot and parent IDs
-├── refs/
-│   └── heads/
-│       ├── main        Commit ID at the main branch tip
-│       └── topic       Commit ID at the topic branch tip
-└── MERGE_HEAD          Incoming parent and unresolved paths, present during conflict resolution
-```
-
-An initial `HEAD` contains `ref: refs/heads/main`. The branch ref appears with the first commit. A detached `HEAD` contains a full commit ID directly. Creating a branch writes another ref to the same commit and copies zero working files.
-
-A blob ID comes from hashing the exact file bytes. Two paths containing the same bytes can refer to the same blob. Staging streams the bytes into a temporary object and computes the hash from that stream. When the object ID already exists, the writer checks for different content before reusing it.
-
-A commit contains a message, timestamp, parent IDs, and a complete path-to-blob map. Its ID comes from hashing the canonical JSON with an empty ID field. The stored JSON includes the computed ID. Reading the commit verifies its identity and validates the snapshot and parent IDs. Worktree restores verify blob checksums before installing files. The SHA-1 IDs preserve the original MiniGit format. SHA-1 is collision-prone, so treat the IDs as local storage identifiers and checksums.
+## Architecture
 
 ```mermaid
 flowchart LR
-    W[Working tree] -->|add copies contents| B[(Blob objects)]
-    W -->|add records paths and IDs| I[Index]
-    I -->|commit captures snapshot| C[(Commit objects)]
-    C -->|commit advances pointer| R[Branch ref]
-    H[HEAD] -->|symbolic reference| R
-    C -->|checkout restores snapshot| W
+    Terminal["Terminal"] --> CLI["Cobra commands"]
+    Browser["React dashboard"] --> HTTP["Go HTTP server and JSON API"]
+    CLI --> Core["Repository engine"]
+    HTTP --> Core
+    Core --> Work["Working tree"]
+    Core --> Metadata[".mgit metadata and objects"]
 ```
 
-## 3. Status, staging, and commits
-
-Think of one file as having up to three versions. Status compares **HEAD to the index** for staged changes and **the index to the working tree** for modified files. A regular file present only in the working tree is untracked. Missing tracked paths count as changes too.
-
-| Scenario | Status |
+| Component | Responsibility |
 | --- | --- |
-| Edit and stage `notes.md` | Staged |
-| Edit it again after staging | Staged and modified |
-| Delete a tracked file | Modified until staged |
-| Stage that deletion | Staged |
-| Create a regular file | Untracked until staged |
+| [Entry point](main.go) and [CLI](cmd/root.go) | Register commands, resolve the repository, hold its lock for the duration of each repository operation, and report failures to stderr. |
+| [Repository discovery](pkg/core/repo.go) and [references](pkg/core/branch.go) | Initialize and locate `.mgit/`, validate paths and ref names, read or advance HEAD, and coordinate access. |
+| [Staging](pkg/core/staging.go), [index](pkg/core/index.go), and [objects](pkg/core/object.go) | Capture file contents, calculate status, validate and serialize snapshots, and read commit objects and blobs. |
+| [Commands](pkg/core/commands.go), [worktree transitions](pkg/core/worktree.go), and [merge engine](pkg/core/merge.go) | Interpret targets, walk commit history, reconcile snapshots, and restore files and metadata. |
+| [HTTP server](pkg/api/server.go) and [UI-enabled entry point](ui.go) | Serve the embedded frontend and API on loopback for one repository per server process. |
+| [React dashboard](web/src/App.tsx) and [typed API client](web/src/api.ts) | Display repository state, collect user actions, refresh after mutations, and poll for updates made through the CLI. |
 
-Suppose `notes.md` contains `A` in HEAD. Edit it to `B`, stage it, then edit it to `C`. A commit captures `B` because commit reads the index. `C` remains a working-tree edit. To stage a deletion, use `mgit add notes.md` even when the path is missing, or use `mgit add .` from the repository root. Committing the last deletion creates a valid empty snapshot. A regular commit with an unchanged index returns an error.
+All persisted state lives in the local filesystem. The working tree is the user’s ordinary directory, and the on-disk metadata is the shared source of state for the CLI and dashboard. Repository commands search upward for the nearest `.mgit/`. The `init` command creates metadata in the current directory. A running UI server keeps the repository root it resolved at startup.
 
-CLI paths are relative to the invoking directory. API paths are relative to the repository root even when `mgit ui` was launched from a nested directory. Both use one index write for a staging batch. An aborted batch can leave harmless, unreferenced blob objects.
-
-## 4. Checkout and reset
-
-Checkout first resolves the target as a branch or a full commit ID, then checks tracked working and staged changes. The worktree updater checks every affected path and refuses to overwrite untracked files. It also checks parent directories when transitioning between a file and a directory at the same path. An unaffected untracked file stays in place.
-
-The updater prepares and checksums all incoming blobs before changing the tree. It moves affected files into a temporary backup directory, installs the replacements, writes the new index, then updates the ref or HEAD. On ordinary errors it attempts to restore the original files and index. If rollback itself fails, the error identifies the directory containing surviving backups. Its `original/` subdirectory keeps their repository-relative paths.
-
-| Reset mode | Moves HEAD | Replaces index | Restores tracked files |
-| --- | --- | --- | --- |
-| Soft | Yes | | |
-| Mixed, the default | Yes | Yes | |
-| Hard | Yes | Yes | Yes |
-
-A hard reset also removes files that exist only in the index if they are absent from the target. It preserves unrelated untracked files and refuses untracked collisions. During a conflicted merge, `mgit reset --hard <current-commit-id>` abandons the merge and restores the tracked snapshot.
-
-## 5. Three-way merge
-
-Commits form a directed acyclic graph. A normal commit has one parent, the initial commit has none, and a merge commit has two. For example, both tips below descend from `A`.
+## Repository format
 
 ```text
-A ── B ── D   main
- ╲
-  C ── E      topic
+.mgit/
+├── HEAD                  Symbolic branch reference or detached commit ID
+├── index                 JSON object with a map of paths to staged blob IDs
+├── objects/              Raw blobs and JSON commits, both addressed by ID
+├── refs/
+│   └── heads/
+│       └── main          Text file with the branch tip’s commit ID
+└── MERGE_HEAD             Incoming commit and unresolved paths during a merge
 ```
 
-MiniGit walks parent links from both tips. If the incoming branch is already reachable from HEAD, the merge is up to date. If HEAD is reachable from the incoming tip, the merge fast-forwards to that tip. For diverged histories, MiniGit removes superseded common ancestors and uses the single remaining merge base. It reports an error for histories with zero or multiple best bases.
+The initial `HEAD` contains `ref: refs/heads/main`. The `main` ref file appears when the first commit is written. A missing index is treated as empty. Repository operations can also create an `operation.lock/` directory and temporary files under `.mgit/`.
 
-For each path in the three snapshots, compare the blob IDs. A missing path acts as a distinct value, which makes deletion part of the same logic.
+### Blobs and commits
 
-| Rule | Outcome |
+A blob holds the exact bytes of a file. Staging streams those bytes into a temporary object and computes the SHA-1 object ID and a SHA-256 digest in the same pass. If an object with that ID already exists, MiniGit compares SHA-256 digests before reusing it. This lets different paths and revisions share a blob when their contents match. Restoration checks the blob’s SHA-1 checksum while copying it to a temporary file.
+
+A commit stores its message, timestamp, zero or more parent IDs, and the complete map of repository-relative file paths to blob IDs. Its ID is the SHA-1 hash of the indented JSON representation with an empty `id` field. MiniGit then writes the JSON with the computed ID filled in. Reading a commit recalculates the checksum and validates the path map and parent IDs. The object format retains SHA-1 IDs for compatibility with earlier MiniGit repositories. They serve as local identifiers and checksums.
+
+### Index and references
+
+The index is a complete proposed snapshot, represented as `{"entries": {...}}`. Staging a deletion removes that path from the index. A ref is a plain-text pointer to a commit, so creating a branch copies a commit ID. A symbolic HEAD selects the ref to update on commit. A detached HEAD stores the commit ID directly and advances independently when a commit is made there. Branch names must be single path components, such as `experiment` or `feature-export`.
+
+## Staging, status, and commits
+
+`add <path>` first resolves the selected path relative to the calling directory. The HTTP endpoint accepts a batch of paths relative to the repository root. A directory is walked recursively, and the resulting blobs replace the selected portion of the index. Missing tracked files in that portion are removed from the index. The updated index is written after the batch has been processed. If a later path fails, blobs already written can remain as unreferenced objects.
+
+`status` compares three views of the same repository to show which changes have been recorded or staged.
+
+| Comparison | Reported state |
 | --- | --- |
-| Both tips agree | Keep their shared value. |
-| Only the incoming tip differs from the base | Take the incoming change. |
-| Only HEAD differs from the base | Keep HEAD’s change. |
-| Both tips differ from the base and each other | Mark a file-level conflict. |
+| HEAD snapshot against index | Staged additions, updates, and deletions |
+| Index against working tree | Unstaged changes, including missing tracked files |
+| Regular working-tree files absent from the index | Untracked paths |
+| Paths recorded in `MERGE_HEAD` | Unresolved merge conflicts |
 
-After a clean merge, the new snapshot has the current tip as its first parent and the incoming tip as its second. The CLI log and dashboard follow first parents to show the current line of development.
+For example, edit a committed file from `A` to `B`, stage it, then edit it to `C`. A commit captures `B` from the index, while `C` remains an unstaged change. A normal commit requires a nonblank message and a changed index. The first commit has no parents, and subsequent normal commits have the current HEAD as their parent. Deleting and staging the last tracked file can produce a valid empty snapshot. The object is stored before the active ref or detached HEAD moves to it.
 
-For text conflicts, MiniGit writes `<<<<<<< HEAD`, `=======`, and `>>>>>>>` markers. For binary conflicts, it keeps the current version where one exists, otherwise it keeps the incoming version. In both cases, the merge state records the unresolved path. Choose the correct contents in an editor or delete the file, then stage that path and commit. An unchanged generated marker file is rejected. Checkout and further merges stop while resolution is in progress.
+The CLI and dashboard display **first-parent history**, starting from the current revision. A merge still records both parents in its commit object. A branch name or full commit ID can be used as a checkout or reset target. The CLI prints short IDs for some operations, and `log` displays the full IDs.
 
-## 6. Local dashboard and security
+## Checkout, reset, and file recovery
 
-`go build -tags ui -o mgit .` embeds the Vite bundle from `web/dist/` using `go:embed`. At runtime the executable serves the application and JSON API at `127.0.0.1`. The default Go build supports CLI workflows without a prior Node build.
+Checkout resolves the target, checks for an unresolved merge and staged or modified paths, then restores the target snapshot. A branch target switches the symbolic HEAD. A commit ID places HEAD in detached mode. Untracked files outside the paths being replaced remain in the working tree.
 
-The dashboard calls `GET /api/overview` every three seconds when idle. It loads status, branches, and history together under the same lock, then refreshes after a mutation. Older responses cannot replace a newer view. The working-tree panel supports per-file staging and stage-all. Search matches commit messages and ID prefixes within the visible first-parent history.
+Checkout, merge, and hard reset use the same worktree updater. It validates the destination snapshot, identifies replacements and deletions, checks destinations and parent paths for collisions, and copies incoming blobs into temporary files with checksum verification. It then moves affected files under `.mgit/worktree-…/original/`, handles file-to-directory and directory-to-file transitions, and installs the verified files. The index is updated before the final ref or merge-state update.
 
-| Endpoint | Purpose |
+If an operation fails after moving files, MiniGit attempts to restore the working tree. If the final metadata step fails, it also attempts to restore the prior index. A failed worktree rollback reports the location of any surviving backups. Metadata writes use temporary files and rename. The multi-file update relies on rollback for ordinary errors, so an interruption or power loss may require manual recovery.
+
+| Reset mode | HEAD or active ref | Index | Working tree |
+| --- | --- | --- | --- |
+| `--soft` | Moves to target | Preserved | Preserved |
+| `--mixed` (default) | Moves to target | Replaced with target snapshot | Preserved |
+| `--hard` | Moves to target | Replaced with target snapshot | Restores target files and removes obsolete tracked or staged paths |
+
+A hard reset can discard uncommitted work in tracked or staged paths. It preserves unrelated untracked files and refuses untracked collisions. During a merge, hard reset is the supported way to abandon the merge. Resetting to the pre-merge HEAD restores its tracked snapshot and clears the merge state.
+
+## Three-way merge
+
+MiniGit walks all parent links reachable from each branch tip. When the incoming tip is already reachable from HEAD, the branch is up to date. When HEAD is an ancestor of the incoming tip, the engine fast-forwards by restoring the incoming snapshot and advancing the current pointer. In both cases the existing commit graph is sufficient.
+
+For diverged histories, MiniGit intersects the reachable sets and removes common commits that have a common child. The remaining candidate must be a single best merge base. The engine reports an error when there is no common ancestor or when multiple best bases remain.
+
+The engine compares the blob IDs for each path in the union of the base and tip snapshots. A missing path participates as an absent value.
+
+| Relationship | Result |
 | --- | --- |
-| `GET /api/overview` | Repository name, status, branches, and history in one response. |
-| `GET /api/status`, `/api/branch`, `/api/log` | Individual read endpoints. |
-| `POST /api/add`, `/api/commit` | Stage paths or commit the index. |
-| `POST /api/branch`, `/api/checkout`, `/api/merge`, `/api/reset` | Branch and history operations. |
+| Both tips agree | Keep the common value |
+| Only the incoming tip differs from the base | Take the incoming value |
+| Only HEAD differs from the base | Keep the HEAD value |
+| Both tips differ from the base and from each other | Mark the path as conflicted |
 
-The listener is local, the HTTP handler checks the host and browser origin, and mutations accept bounded JSON bodies. The core validates stored paths and object IDs, uses repository-rooted filesystem operations, and rejects symlinks when staging or rewriting files. The CLI and API take the same `.mgit/operation.lock` while operating. Normal exits release it. If a process is killed and leaves the lock directory, close any running MiniGit commands and inspect `.mgit/` for worktree backups before removing the stale lock.
+If a chosen value is absent, the path is deleted from the merged snapshot. A clean divergent merge writes a commit whose first parent is the previous HEAD and whose second parent is the incoming tip.
 
-## 7. Scope and tradeoffs
+During a conflict, the index includes changes that could be merged automatically. For a conflicted path, it preserves the HEAD version when one exists. The working tree contains text conflict markers for UTF-8 files without NUL bytes. For binary conflicts, it keeps the HEAD version when available and otherwise keeps the incoming file. `MERGE_HEAD` records the incoming commit and unresolved paths. For text conflicts it also records the generated marker blob ID, so staging an unchanged marker file is rejected.
 
-- **Snapshot cost.** Each commit keeps a full path-to-blob map, so commit metadata grows with tracked file count. Identical file contents share an object. Status walks the working tree and hashes tracked files, and history reads commit objects on demand.
-- **Merge granularity.** Conflict detection is at file level. Independent edits to separate lines in the same file still require a manual resolution. File/directory conflicts that would create an invalid snapshot and histories with multiple best bases are rejected.
-- **Local file format.** The format covers regular files and their contents. It omits remote transport, Git interoperability, rename detection, permission tracking, and a repository-level ignore engine. The source repository’s `.gitignore` is used by Git.
-- **Recovery.** Atomic file replacement and rollback cover ordinary filesystem errors. Power loss, forced termination, concurrent edits by external programs, and failed rollback can require manual recovery. Older ordinary MiniGit repositories can retain their SHA-1 objects and refs.
+Resolve each path in the working tree, then stage the replacement or deletion. Commit becomes available after the unresolved list is empty, and the resulting commit includes both parents. Checkout and further merges are blocked while this merge is in progress.
 
-## 8. Interview preparation
+## Local server and dashboard
 
-| Interview question | What to explain |
+`go build -tags ui -o mgit .` includes the entry point that embeds `web/dist/`. Vite produces the bundle from the React and TypeScript source. At runtime, the Go executable serves the assets and JSON API on IPv4 loopback, defaulting to `127.0.0.1:8080`. Use `ui --port <port>` for another port. A CLI-only build omits the embedded bundle.
+
+The dashboard gets working-tree status, branches, and first-parent history through `GET /api/overview`. It polls every three seconds when idle, refreshes after actions, and uses request IDs to keep stale responses from replacing newer state. It filters history by message or ID prefix in the browser. Both successful operations and errors trigger a refresh, which lets the dashboard display the new conflict state after a merge returns an error.
+
+### Coordination and request handling
+
+CLI repository commands and HTTP API handlers acquire an exclusive directory lock at `.mgit/operation.lock`. The server also serializes API requests with a mutex. An existing lock causes the competing operation to return a repository-busy error. The server holds the repository lock while assembling an overview, which makes its status, branch list, and history consistent with one another across MiniGit operations. External editor writes are outside that lock.
+
+The server checks the request host and, when supplied, the browser origin and fetch-site headers. Mutating endpoints require JSON bodies limited to 1 MiB and reject unknown fields or extra JSON values. Filesystem access is rooted in the repository, with path and object-ID validation. Tracking is limited to regular files, and path access rejects symlink components. If a process is interrupted and leaves a stale lock, close the MiniGit processes and inspect any worktree backup directory before removing the stale lock directory.
+
+### API reference
+
+Read endpoints return JSON. Successful mutations return HTTP 200 with an empty body. Errors return text. An operation rejected by the engine, including a conflicted merge or busy repository, returns HTTP 409. Invalid JSON, oversized bodies, and incorrect content types return 400, 413, and 415, respectively.
+
+| Method and path | Request or response |
 | --- | --- |
-| What does `add` do that `commit` does differently? | Walk through the `A → B → C` example. Explain why capturing bytes at stage time matters. |
-| How does deduplication work? | Separate the path recorded in the snapshot from the raw bytes addressed by the blob ID. |
-| What makes history a graph? | Draw two divergent branches and explain why a merge commit stores both parents while the history view follows the first. |
-| How does a deletion survive a merge? | Compare a missing blob ID with the base value. Show how the worktree updater removes the tracked file. |
-| How do you prevent checkout from losing data? | Describe dirty-tree checks, untracked collision checks, preflight blob verification, and rollback. |
-| How would you support large repositories? | Discuss efficient directory trees, incremental status, and on-demand history pagination. Tie the proposal to the current cost of full snapshots and working-tree scans. |
+| `GET /api/overview` | `name`, `status`, `branchList`, and `log` in one response |
+| `GET /api/status` | `staged`, `modified`, `untracked`, `currentBranch`, `headCommit`, `merging`, and `conflicts` |
+| `GET /api/branch` | A `branches` array and the `current` branch name |
+| `GET /api/log` | First-parent entries containing `id`, `message`, `timestamp`, and `parents` |
+| `POST /api/add` | `{"paths":["notes.md"]}` |
+| `POST /api/commit` | `{"message":"Update notes"}` |
+| `POST /api/branch` | `{"name":"experiment"}` |
+| `POST /api/checkout` | `{"target":"experiment"}` |
+| `POST /api/merge` | `{"targetBranch":"experiment"}` |
+| `POST /api/reset` | `{"mode":"mixed","target":"main"}`. The mode must be `soft`, `mixed`, or `hard`. |
 
-To demonstrate the hard case, create two branches from one commit, edit the same file differently on each, then merge. Show the conflict, check that commit is blocked, resolve and stage the file, and run `mgit log`. The resulting commit object in `.mgit/objects/` records both parents.
+With `mgit ui` running on the default port, the following commands inspect the repository and stage an existing file relative to its root.
+
+```sh
+curl http://127.0.0.1:8080/api/overview
+curl --fail-with-body http://127.0.0.1:8080/api/add \
+  -H 'Content-Type: application/json' \
+  -d '{"paths":["notes.md"]}'
+```
+
+## Development, verification, and limits
+
+For frontend development, start an embedded-UI build of MiniGit on port 8080. In `web/`, run `npm ci` and `npm run dev`. Vite proxies `/api` to the local Go server. See the [frontend README](web/README.md) and [CI workflow](.github/workflows/ci.yml) for the development and verification commands.
+
+[Core tests](pkg/core/core_test.go) cover staged deletions, branch and reset behavior, fast-forwards, conflicts, collision checks, and rollback when metadata writes fail. [API tests](pkg/api/server_test.go) cover repository-relative staging, dashboard and API routing, and request validation. CI runs CLI and UI build checks on Linux and Windows, and runs the Go race detector on Linux.
+
+- **Storage and status.** Blobs are deduplicated, but each commit records a complete path map. Status walks the working tree and hashes indexed regular files, and history loads the first-parent chain without pagination. These costs grow with the tracked files and history.
+- **Merge granularity.** Merging compares whole-file blob IDs. Separate line edits in the same file can conflict, and the engine rejects incompatible file/directory layouts and histories with multiple best merge bases.
+- **File and repository scope.** MiniGit records file paths and contents in its own local format. Remote synchronization, Git-format interoperability, rename detection, permission tracking, and user-defined ignore rules are outside its scope. Directory scans skip `.git` and `.mgit`; the source repository’s `.gitignore` applies to Git operations on this project.
